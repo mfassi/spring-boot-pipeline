@@ -1,0 +1,189 @@
+trigger:
+  - main
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+parameters:
+  - name: environment
+    displayName: 'Target Environment'
+    type: string
+    default: 'dev'
+    values:
+      - dev
+      - staging
+      - prod
+  - name: app_repo_name
+    displayName: 'App Repository Name'
+    type: string
+    default: 'NEA/IAC2'
+
+variables:
+  - name: AWS_SERVICE_CONNECTION
+    value: 'AWS-Service-Connection'
+  - name: WS_ACCOUNT_ID
+    value: '123456789012' # Placeholder: Replace with actual account ID
+
+  - template: build-vars.yml@app_repo
+
+  - name: ECR_REGISTRY
+    value: '$(AWS_ACCOUNT_ID).dkr.ecr.$(AWS_REGION).amazonaws.com'
+  - name: TAG
+    value: '$(Build.BuildId)-${{ parameters.environment }}'
+  - name: IMAGE_URI
+    value: '$(ECR_REGISTRY)/$(IMAGE_NAME):$(TAG)'
+  # COSIGN_PASSWORD must be configured as a secret pipeline variable
+
+resources:
+  repositories:
+    - repository: app_repo
+      type: git
+      name: ${{ parameters.app_repo_name }}
+
+stages:
+  - stage: Build
+    displayName: 'Build and Push'
+    jobs:
+      - job: BuildScanSignPush
+        displayName: 'Maven Build, Docker Build, Scan & Sign'
+        steps:
+          - checkout: self
+          - checkout: app_repo
+
+          - task: Cache@2
+            displayName: 'Cache Maven local repo'
+            inputs:
+              key: 'maven | "$(Agent.OS)" | app_repo/pom.xml'
+              restoreKeys: |
+                maven | "$(Agent.OS)"
+              path: $(Pipeline.Workspace)/.m2/repository
+
+          - task: Maven@4
+            inputs:
+              mavenPomFile: 'app_repo/pom.xml'
+              goals: 'package -DskipTests'
+              publishJUnitResults: false
+              javaHomeOption: 'JDKVersion'
+              jdkVersionOption: '$(JDK_VERSION)'
+              mavenOptions: '-Dmaven.repo.local=$(Pipeline.Workspace)/.m2/repository'
+            displayName: 'Compile Spring Boot Application'
+
+          - script: |
+              mkdir -p app_repo/target/dependency
+              cd app_repo/target/dependency
+              jar -xf ../*.jar
+            displayName: 'Extract dependencies for Docker build'
+
+          - task: AWSShellScript@1
+            displayName: 'ECR Login'
+            inputs:
+              awsCredentials: $(AWS_SERVICE_CONNECTION)
+              regionName: $(AWS_REGION)
+              scriptType: 'inline'
+              inlineScript: |
+                aws ecr get-login-password --region $(AWS_REGION) | docker login --username AWS --password-stdin $(ECR_REGISTRY)
+
+          - script: |
+              cd app_repo
+              
+              # Define a static tag per environment to use exclusively for caching
+              CACHE_IMAGE="$(ECR_REGISTRY)/$(IMAGE_NAME):latest-${{ parameters.environment }}"
+              
+              echo "Building Docker image: $(IMAGE_URI)"
+              export DOCKER_BUILDKIT=1
+              docker build \
+                --build-arg BUILDKIT_INLINE_CACHE=1 \
+                --cache-from $CACHE_IMAGE \
+                -t $(IMAGE_URI) \
+                -t $CACHE_IMAGE .
+              
+              echo "Installing Trivy..."
+              curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+              
+              echo "Scanning image with Trivy (CRITICAL only, --exit-code 1)..."
+              trivy image --severity CRITICAL --ignore-unfixed --exit-code 1 $(IMAGE_URI)
+              
+              echo "Pushing Docker image to ECR..."
+              docker push $(IMAGE_URI)
+              docker push $CACHE_IMAGE
+            displayName: 'Docker Build, Scan, and Push'
+
+          - task: DownloadSecureFile@1
+            name: cosignKey
+            displayName: 'Download Cosign Private Key'
+            inputs:
+              secureFile: 'cosign.key'
+
+          - script: |
+              cd app_repo
+              echo "Installing Cosign..."
+              curl -O -L "https://github.com/sigstore/cosign/releases/latest/download/cosign-linux-amd64"
+              sudo mv cosign-linux-amd64 /usr/local/bin/cosign
+              sudo chmod +x /usr/local/bin/cosign
+              
+              echo "Signing the Docker image..."
+              cosign sign --key $(cosignKey.secureFilePath) -y $(IMAGE_URI)
+            displayName: 'Sign Image with Cosign'
+            env:
+              COSIGN_PASSWORD: $(COSIGN_PASSWORD)
+
+  - stage: Deploy
+    displayName: 'Verify and Deploy'
+    dependsOn: Build
+    jobs:
+      - deployment: DeployToEKS
+        displayName: 'Deploy to ${{ parameters.environment }}'
+        environment: ${{ parameters.environment }} # Triggers ADO environment approvals
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - checkout: app_repo # Required to pull helm charts and cosign public key in deployment job
+                
+                - task: DownloadSecureFile@1
+                  name: cosignPub
+                  displayName: 'Download Cosign Public Key'
+                  inputs:
+                    secureFile: 'cosign.pub'
+
+                - script: |
+                    echo "Installing Cosign..."
+                    curl -O -L "https://github.com/sigstore/cosign/releases/latest/download/cosign-linux-amd64"
+                    sudo mv cosign-linux-amd64 /usr/local/bin/cosign
+                    sudo chmod +x /usr/local/bin/cosign
+                  displayName: 'Install Cosign for Verification'
+
+                - task: AWSShellScript@1
+                  displayName: 'Verify Signature & Helm Deploy to EKS'
+                  inputs:
+                    awsCredentials: $(AWS_SERVICE_CONNECTION)
+                    regionName: $(AWS_REGION)
+                    scriptType: 'inline'
+                    inlineScript: |
+                      # Authenticate to EKS
+                      echo "Authenticating to EKS cluster eks-cluster-${{ parameters.environment }}..."
+                      aws eks update-kubeconfig --name eks-cluster-${{ parameters.environment }} --region $(AWS_REGION)
+                      
+                      cd app_repo
+                      
+                      echo "Fetching image digest from ECR..."
+                      IMAGE_DIGEST=$(aws ecr describe-images --repository-name $(IMAGE_NAME) --image-ids imageTag=$(TAG) --query 'imageDetails[0].imageDigest' --output text)
+                      
+                      if [ -z "$IMAGE_DIGEST" ] || [ "$IMAGE_DIGEST" == "None" ]; then
+                        echo "Error: Failed to fetch image digest for tag $(TAG)"
+                        exit 1
+                      fi
+                      
+                      FULL_IMAGE_URI="$(ECR_REGISTRY)/$(IMAGE_NAME)@$IMAGE_DIGEST"
+                      
+                      echo "Verifying image signature against public key for digest $IMAGE_DIGEST..."
+                      cosign verify --key $(cosignPub.secureFilePath) $FULL_IMAGE_URI
+                      
+                      echo "Deploying via Helm..."
+                      helm upgrade --install spring-boot-app-${{ parameters.environment }} ./charts \
+                        --namespace ${{ parameters.environment }} \
+                        --create-namespace \
+                        --set image.repository=$(ECR_REGISTRY)/$(IMAGE_NAME) \
+                        --set image.digest=$IMAGE_DIGEST \
+                        --wait
